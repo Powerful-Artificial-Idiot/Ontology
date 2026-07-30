@@ -56,3 +56,7 @@ queries fail closed.
 This phase does not implement GitHub Artifact download, scheduling, a production
 UI, LLM planning, vector retrieval, Neo4j integration, source write-back, or
 automatic remote synchronization.
+
+Phase 2C extends this baseline with controlled remote artifact synchronization;
+see `docs/personal-knowledge-sync-runbook.md`. The Phase 2B contract and local
+ingestion behavior remain unchanged.

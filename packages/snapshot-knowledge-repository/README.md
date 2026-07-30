@@ -47,3 +47,29 @@ content hash, and source commit. The manufacturing repository remains separate.
 The original three-query runner remains under `experimental/personal-knowledge`.
 It is not imported by the Agent API. The formal API uses
 `GovernedPersonalKnowledgePlanner` instead.
+
+## Controlled remote synchronization
+
+Phase 2C adds an independent GitHub Actions artifact client. It requires an
+immutable commit, workflow run, or artifact identity, downloads only from the
+configured repository and workflow, enforces archive and expanded-size limits,
+and rejects redirects to insecure schemes, unsafe ZIP paths, links, unsupported
+compression, checksum drift, source-commit drift, and invalid governed content.
+
+`PersonalKnowledgeSynchronizationService` serializes sync and rollback operations
+with an atomic filesystem lock. `--dry-run` performs download, extraction,
+contract validation, repository construction, and smoke retrieval without
+promotion. Valid candidates are promoted through the existing atomic pointer;
+duplicate source commits are skipped. Restart recovery revalidates active storage
+and falls back to a validated previous pointer without affecting manufacturing
+repositories.
+
+The authenticated administration endpoints are:
+
+- `POST /api/personal-knowledge/admin/sync`
+- `POST /api/personal-knowledge/admin/rollback`
+- `GET /api/personal-knowledge/admin/history`
+
+They require the separately configured internal admin Bearer token and are rate
+limited. Token values, provider response bodies, filesystem paths, and complete
+query text are excluded from API responses and synchronization audit metadata.
