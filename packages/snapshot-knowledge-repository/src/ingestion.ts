@@ -20,6 +20,18 @@ export type ActivePersonalKnowledgeSnapshotInfo = {
   objectCount: number;
   relationCount: number;
   loadedAt: string;
+  artifact?: SnapshotArtifactIdentity;
+};
+
+export type SnapshotArtifactIdentity = {
+  owner: string;
+  repository: string;
+  workflowRunId: number;
+  artifactId: number;
+  artifactName: string;
+  sourceCommit: string;
+  createdAt: string;
+  archiveSha256: string;
 };
 
 type ActivePointer = ActivePersonalKnowledgeSnapshotInfo & { versionDirectory: string };
@@ -43,7 +55,7 @@ export class PersonalKnowledgeSnapshotIngestionService {
   static async create(options: PersonalKnowledgeIngestionOptions): Promise<PersonalKnowledgeSnapshotIngestionService> {
     const service = new PersonalKnowledgeSnapshotIngestionService(options);
     ["candidates", "versions", "previous"].forEach((name) => mkdirSync(resolve(options.runtimeDirectory, name), { recursive: true }));
-    await service.restoreActive();
+    await service.restoreActiveWithRecovery();
     return service;
   }
 
@@ -63,7 +75,7 @@ export class PersonalKnowledgeSnapshotIngestionService {
       .map(({ versionDirectory: _versionDirectory, ...info }) => info);
   }
 
-  async ingestCandidate(source: PersonalKnowledgeArtifactSource): Promise<ActivePersonalKnowledgeSnapshotInfo> {
+  async ingestCandidate(source: PersonalKnowledgeArtifactSource, artifactIdentity?: SnapshotArtifactIdentity): Promise<ActivePersonalKnowledgeSnapshotInfo> {
     const traceId = `personal-snapshot.${randomUUID()}`;
     await this.audit("snapshot_candidate_received", "completed", traceId);
     try {
@@ -80,6 +92,7 @@ export class PersonalKnowledgeSnapshotIngestionService {
         objectCount: artifact.snapshot.objects.length,
         relationCount: artifact.snapshot.relations.length,
         loadedAt,
+        artifact: artifactIdentity,
         versionDirectory: artifact.snapshot.contentHash,
       };
       const previous = this.readActivePointer();
@@ -120,12 +133,40 @@ export class PersonalKnowledgeSnapshotIngestionService {
     }
   }
 
-  private async restoreActive(): Promise<void> {
-    const pointer = this.readActivePointer();
-    if (!pointer) return;
+  private async restoreActiveWithRecovery(): Promise<void> {
+    let pointer: ActivePointer | null = null;
+    try {
+      pointer = this.readActivePointer();
+      if (!pointer) return;
+      const artifact = await this.loadVersion(pointer);
+      this.active = { info: withoutDirectory(pointer), repository: artifact };
+      return;
+    } catch (error) {
+      await this.audit("snapshot_recovery_started", "failed", `personal-recovery.${randomUUID()}`, { reason: safeReason(error) });
+    }
+    const previousFiles = readdirSync(resolve(this.options.runtimeDirectory, "previous")).filter((name) => name.endsWith(".json")).sort().reverse();
+    for (const name of previousFiles) {
+      try {
+        const previous = JSON.parse(readFileSync(resolve(this.options.runtimeDirectory, "previous", name), "utf8")) as ActivePointer;
+        const repository = await this.loadVersion(previous);
+        const recovered = { ...previous, loadedAt: this.now().toISOString() };
+        this.writePointer(recovered);
+        this.active = { info: withoutDirectory(recovered), repository };
+        await this.audit("snapshot_recovery_completed", "completed", `personal-recovery.${randomUUID()}`, { contentHash: recovered.contentHash });
+        return;
+      } catch {
+        continue;
+      }
+    }
+    this.active = null;
+    await this.audit("snapshot_recovery_failed", "failed", `personal-recovery.${randomUUID()}`, { previousCandidates: previousFiles.length });
+  }
+
+  private async loadVersion(pointer: ActivePointer): Promise<SnapshotKnowledgeRepository> {
     const artifact = loadPersonalKnowledgeArtifact({ artifactDirectory: resolve(this.options.runtimeDirectory, "versions", pointer.versionDirectory) });
     await (this.options.smokeQuery?.(artifact.repository) ?? this.defaultSmokeQuery(artifact.repository));
-    this.active = { info: withoutDirectory(pointer), repository: artifact.repository };
+    if (artifact.snapshot.contentHash !== pointer.contentHash) throw new Error("Active Personal Knowledge pointer content hash mismatch.");
+    return artifact.repository;
   }
 
   private defaultSmokeQuery(repository: SnapshotKnowledgeRepository): void {
@@ -182,6 +223,7 @@ function withoutDirectory(pointer: ActivePointer): ActivePersonalKnowledgeSnapsh
     objectCount: pointer.objectCount,
     relationCount: pointer.relationCount,
     loadedAt: pointer.loadedAt,
+    artifact: pointer.artifact ? { ...pointer.artifact } : undefined,
   };
 }
 

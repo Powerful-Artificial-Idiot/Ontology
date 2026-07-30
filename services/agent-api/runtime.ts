@@ -47,6 +47,8 @@ import { PublishedKnowledgeOverlayRepository, type InspectableKnowledgeAuthoring
 import { PersonalKnowledgeSnapshotIngestionService } from "../../packages/snapshot-knowledge-repository/src/ingestion";
 import { PersonalKnowledgeQueryService } from "../../packages/snapshot-knowledge-repository/src/query";
 import { createPersonalKnowledgeApiHandler } from "../personal-knowledge-api/handler";
+import { GitHubPersonalKnowledgeArtifactClient } from "../../packages/personal-knowledge-artifact-client/src/index";
+import { PersonalKnowledgeSynchronizationService } from "../../packages/snapshot-knowledge-repository/src/synchronization";
 
 export type AgentKnowledgeRepositoryMode = "mock" | "neo4j";
 export type AgentDocumentEvidenceMode = "canonical" | "governed";
@@ -154,6 +156,22 @@ export async function createConfiguredAgentApiRuntime(environment: NodeJS.Proces
   if (personalArtifactDirectory) await personalKnowledge.ingestCandidate({ artifactDirectory: personalArtifactDirectory });
   else if (personalSnapshotPath) await personalKnowledge.ingestCandidate({ snapshotPath: personalSnapshotPath });
   const personalQuery = new PersonalKnowledgeQueryService(personalKnowledge, core.audit);
+  const remoteConfiguration = [environment.PERSONAL_KNOWLEDGE_GITHUB_TOKEN, environment.PERSONAL_KNOWLEDGE_GITHUB_OWNER, environment.PERSONAL_KNOWLEDGE_GITHUB_REPOSITORY, environment.PERSONAL_KNOWLEDGE_WORKFLOW];
+  if (remoteConfiguration.some(Boolean) && !remoteConfiguration.every(Boolean)) throw new Error("Personal Knowledge GitHub synchronization configuration is incomplete.");
+  if (remoteConfiguration.every(Boolean) && security.profile === "production" && !environment.PERSONAL_KNOWLEDGE_ADMIN_TOKEN) throw new Error("PERSONAL_KNOWLEDGE_ADMIN_TOKEN is required when production remote synchronization is configured.");
+  const personalSynchronization = remoteConfiguration.every(Boolean)
+    ? new PersonalKnowledgeSynchronizationService({
+        runtimeDirectory: resolve(environment.MKG_PERSONAL_KNOWLEDGE_RUNTIME_DIR ?? resolve(deployment.dataDirectory, "personal-knowledge")),
+        ingestion: personalKnowledge,
+        client: new GitHubPersonalKnowledgeArtifactClient({
+          token: environment.PERSONAL_KNOWLEDGE_GITHUB_TOKEN!,
+          owner: environment.PERSONAL_KNOWLEDGE_GITHUB_OWNER!,
+          repository: environment.PERSONAL_KNOWLEDGE_GITHUB_REPOSITORY!,
+          workflow: environment.PERSONAL_KNOWLEDGE_WORKFLOW!,
+        }),
+        audit: core.audit,
+      })
+    : undefined;
   const usesLlm = semantic.mode !== "deterministic" || answer.mode !== "template";
   const timeoutMs = parsePositiveInteger(environment.MKG_AGENT_RUN_TIMEOUT_MS, usesLlm ? 60_000 : 10_000);
   return {
@@ -178,7 +196,7 @@ export async function createConfiguredAgentApiRuntime(environment: NodeJS.Proces
     security,
     authoringHandler: authoring.handler,
     personalKnowledge,
-    personalKnowledgeHandler: createPersonalKnowledgeApiHandler({ ingestion: personalKnowledge, query: personalQuery, security, audit: core.audit }),
+    personalKnowledgeHandler: createPersonalKnowledgeApiHandler({ ingestion: personalKnowledge, query: personalQuery, security, audit: core.audit, synchronization: personalSynchronization, adminToken: environment.PERSONAL_KNOWLEDGE_ADMIN_TOKEN }),
     close: async () => {
       await authoring.close();
       if (repository instanceof Neo4jKnowledgeRepository) await repository.close();

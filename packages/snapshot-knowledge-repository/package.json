@@ -7,11 +7,13 @@
     ".": "./src/index.ts",
     "./artifact": "./src/artifact.ts",
     "./ingestion": "./src/ingestion.ts",
-    "./query": "./src/query.ts"
+    "./query": "./src/query.ts",
+    "./synchronization": "./src/synchronization.ts"
   },
   "dependencies": {
     "@mkg/agent-core": "0.1.0",
     "@mkg/knowledge-contracts": "1.1.0",
+    "@mkg/personal-knowledge-artifact-client": "0.1.0",
     "ajv": "^8.20.0"
   }
 }
