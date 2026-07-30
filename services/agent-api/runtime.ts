@@ -196,7 +196,16 @@ export async function createConfiguredAgentApiRuntime(environment: NodeJS.Proces
     security,
     authoringHandler: authoring.handler,
     personalKnowledge,
-    personalKnowledgeHandler: createPersonalKnowledgeApiHandler({ ingestion: personalKnowledge, query: personalQuery, security, audit: core.audit, synchronization: personalSynchronization, adminToken: environment.PERSONAL_KNOWLEDGE_ADMIN_TOKEN }),
+    personalKnowledgeHandler: createPersonalKnowledgeApiHandler({
+      ingestion: personalKnowledge,
+      query: personalQuery,
+      security,
+      audit: core.audit,
+      synchronization: personalSynchronization,
+      adminToken: environment.PERSONAL_KNOWLEDGE_ADMIN_TOKEN,
+      publicQueryTimeoutMs: parsePositiveInteger(environment.MKG_PERSONAL_KNOWLEDGE_PUBLIC_QUERY_TIMEOUT_MS, 5_000),
+      publicQueryRateLimit: parsePositiveInteger(environment.MKG_PERSONAL_KNOWLEDGE_PUBLIC_QUERY_RATE_LIMIT, 20),
+    }),
     close: async () => {
       await authoring.close();
       if (repository instanceof Neo4jKnowledgeRepository) await repository.close();

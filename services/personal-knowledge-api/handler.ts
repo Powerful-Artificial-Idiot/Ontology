@@ -5,9 +5,17 @@ import type { AgentApiSecurityRuntime } from "../agent-api/security";
 import type { PersonalKnowledgeSnapshotIngestionService } from "../../packages/snapshot-knowledge-repository/src/ingestion";
 import type { PersonalKnowledgeSynchronizationService } from "../../packages/snapshot-knowledge-repository/src/synchronization";
 import {
+  PERSONAL_KNOWLEDGE_QUERY_CONTRACT_VERSION,
+  validatePublicPersonalKnowledgeQueryRequest,
+  type PublicPersonalKnowledgeCitation,
+  type PublicPersonalKnowledgeQueryResponse,
+  type PublicPersonalKnowledgeSnapshot,
+} from "../../packages/personal-knowledge-query-contract/src/index";
+import {
   PERSONAL_KNOWLEDGE_DOMAIN,
   PersonalKnowledgeQueryError,
   PersonalKnowledgeQueryService,
+  type PersonalEvidenceItem,
   type PersonalKnowledgeQueryRequest,
 } from "../../packages/snapshot-knowledge-repository/src/query";
 
@@ -18,10 +26,13 @@ export type PersonalKnowledgeApiRuntime = {
   audit: AgentAuditStore;
   synchronization?: PersonalKnowledgeSynchronizationService;
   adminToken?: string;
+  publicQueryTimeoutMs?: number;
+  publicQueryRateLimit?: number;
 };
 
 export function createPersonalKnowledgeApiHandler(runtime: PersonalKnowledgeApiRuntime) {
   const adminAttempts = new Map<string, { count: number; resetAt: number }>();
+  const publicAttempts = new Map<string, { count: number; resetAt: number }>();
   return async (request: IncomingMessage, response: ServerResponse, traceId: string): Promise<void> => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     const path = url.pathname.replace(/^\/api\/personal-knowledge\/?/, "");
@@ -33,6 +44,81 @@ export function createPersonalKnowledgeApiHandler(runtime: PersonalKnowledgeApiR
         ...(info ?? {}),
         sync: runtime.synchronization?.getStatus() ?? { inProgress: false },
       }, traceId);
+    }
+    if (path === "public-query") {
+      if (request.method !== "POST") return send(response, 405, { error: { code: "METHOD_NOT_ALLOWED", message: "Use POST for public knowledge queries." }, traceId }, traceId, { Allow: "POST" });
+      const clientKey = request.socket.remoteAddress ?? "unknown";
+      if (!consumeRateLimit(publicAttempts, clientKey, runtime.publicQueryRateLimit ?? 20, 60_000)) {
+        await recordPublicAudit(runtime, traceId, "rate_limited", 0, Date.now(), undefined);
+        return send(response, 429, { error: { code: "RATE_LIMITED", message: "Public knowledge query rate limit exceeded." }, traceId }, traceId, { "Retry-After": "60" });
+      }
+      if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) return send(response, 415, { error: { code: "UNSUPPORTED_MEDIA_TYPE", message: "Content-Type must be application/json." }, traceId }, traceId);
+      const startedAt = Date.now();
+      let body: unknown;
+      try {
+        body = await readBody(request, 16 * 1024);
+      } catch {
+        await recordPublicAudit(runtime, traceId, "invalid_request", 0, startedAt, undefined);
+        return send(response, 400, { error: { code: "INVALID_REQUEST", message: "Request body exceeds 16 KB." }, traceId }, traceId);
+      }
+      const validation = validatePublicPersonalKnowledgeQueryRequest(body);
+      if (!validation.valid) {
+        await recordPublicAudit(runtime, traceId, "invalid_request", 0, startedAt, undefined);
+        return send(response, 400, { error: { code: "INVALID_REQUEST", message: validation.message }, traceId }, traceId);
+      }
+      const info = runtime.ingestion.getActiveSnapshotInfo();
+      if (!info?.sourceCommit) {
+        const unavailable: PublicPersonalKnowledgeQueryResponse = { contractVersion: PERSONAL_KNOWLEDGE_QUERY_CONTRACT_VERSION, status: "unavailable", message: "The published knowledge snapshot is currently unavailable.", requestId: traceId };
+        await recordPublicAudit(runtime, traceId, "unavailable", 0, startedAt, undefined);
+        return send(response, 503, unavailable, traceId);
+      }
+      try {
+        const result = await withTimeout(
+          runtime.query.query({ domain: PERSONAL_KNOWLEDGE_DOMAIN, question: validation.value.query, limit: validation.value.limit }, "public-research-reader", traceId),
+          runtime.publicQueryTimeoutMs ?? 5_000,
+        );
+        const citations = publicCitations(result.evidencePack.items, info.sourceCommit);
+        const snapshot = publicSnapshot(info);
+        if (!citations.length || !result.answer.claims.some((claim) => claim.classification === "fact" && claim.citations.length)) {
+          const insufficient: PublicPersonalKnowledgeQueryResponse = {
+            contractVersion: PERSONAL_KNOWLEDGE_QUERY_CONTRACT_VERSION,
+            status: "insufficient_evidence",
+            explanation: "No supported claim was found in the published knowledge snapshot.",
+            citations,
+            snapshot,
+            requestId: traceId,
+          };
+          await recordPublicAudit(runtime, traceId, "insufficient_evidence", citations.length, startedAt, result.plan.operation);
+          return send(response, 200, insufficient, traceId);
+        }
+        const answered: PublicPersonalKnowledgeQueryResponse = {
+          contractVersion: PERSONAL_KNOWLEDGE_QUERY_CONTRACT_VERSION,
+          status: "answered",
+          answer: result.answer.summary,
+          citations,
+          snapshot,
+          requestId: traceId,
+        };
+        await recordPublicAudit(runtime, traceId, "answered", citations.length, startedAt, result.plan.operation);
+        return send(response, 200, answered, traceId);
+      } catch (error) {
+        if (error instanceof PersonalKnowledgeQueryError && ["EVIDENCE_INSUFFICIENT", "CITATION_INVALID", "UNSUPPORTED_OPERATION"].includes(error.code)) {
+          const insufficient: PublicPersonalKnowledgeQueryResponse = {
+            contractVersion: PERSONAL_KNOWLEDGE_QUERY_CONTRACT_VERSION,
+            status: "insufficient_evidence",
+            explanation: "No supported claim was found in the published knowledge snapshot.",
+            citations: [],
+            snapshot: publicSnapshot(info),
+            requestId: traceId,
+          };
+          await recordPublicAudit(runtime, traceId, "insufficient_evidence", 0, startedAt, "unsupported-or-uncited");
+          return send(response, 200, insufficient, traceId);
+        }
+        const timedOut = error instanceof Error && error.message === "PUBLIC_QUERY_TIMEOUT";
+        await recordPublicAudit(runtime, traceId, timedOut ? "timeout" : "unavailable", 0, startedAt, undefined);
+        const unavailable: PublicPersonalKnowledgeQueryResponse = { contractVersion: PERSONAL_KNOWLEDGE_QUERY_CONTRACT_VERSION, status: "unavailable", message: timedOut ? "The research query timed out. Please try again." : "The published knowledge service is currently unavailable.", requestId: traceId };
+        return send(response, 503, unavailable, traceId);
+      }
     }
     if (path.startsWith("admin/")) {
       if (!runtime.adminToken || !runtime.synchronization) return send(response, 503, { error: { code: "ADMIN_SYNC_UNAVAILABLE", message: "Personal Knowledge administration is not configured." }, traceId }, traceId);
@@ -134,16 +220,56 @@ function validateSyncRequest(value: unknown): { selector?: { commitSha?: string;
   return { selector: { commitSha: value.commitSha as string | undefined, workflowRunId: value.workflowRunId as number | undefined, artifactId: value.artifactId as number | undefined }, dryRun: value.dryRun === true };
 }
 
-function send(response: ServerResponse, status: number, payload: unknown, traceId: string): void {
+function send(response: ServerResponse, status: number, payload: unknown, traceId: string, additionalHeaders: Record<string, string> = {}): void {
   response.writeHead(status, {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Authorization,Content-Type",
-    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
     "Cache-Control": "no-store",
     "Content-Type": "application/json; charset=utf-8",
     "X-Trace-Id": traceId,
+    ...additionalHeaders,
   });
   response.end(payload === undefined ? undefined : JSON.stringify(payload));
+}
+
+function publicCitations(items: PersonalEvidenceItem[], sourceCommit: string): PublicPersonalKnowledgeCitation[] {
+  return items.map((item) => ({
+    id: item.personalKnowledge.canonicalId,
+    title: item.personalKnowledge.title,
+    contentType: item.personalKnowledge.objectType,
+    sourceUrl: item.personalKnowledge.sourceUrl,
+    sectionTitle: item.personalKnowledge.sectionTitle,
+    sourceCommit,
+    excerpt: item.excerpt,
+  }));
+}
+
+function publicSnapshot(info: NonNullable<ReturnType<PersonalKnowledgeSnapshotIngestionService["getActiveSnapshotInfo"]>>): PublicPersonalKnowledgeSnapshot {
+  if (!info.sourceCommit) throw new Error("PUBLIC_SNAPSHOT_IDENTITY_MISSING");
+  return { schemaVersion: info.schemaVersion, sourceCommit: info.sourceCommit, contentHash: info.contentHash, loadedAt: info.loadedAt, objectCount: info.objectCount, relationCount: info.relationCount };
+}
+
+async function withTimeout<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("PUBLIC_QUERY_TIMEOUT")), timeoutMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function recordPublicAudit(runtime: PersonalKnowledgeApiRuntime, traceId: string, outcome: string, resultCount: number, startedAt: number, category: string | undefined): Promise<void> {
+  await runtime.audit.append({
+    id: `audit.personal-public.${randomUUID()}`,
+    traceId,
+    actorId: "public-research-reader",
+    action: "personal_public_query",
+    resourceIds: ["domain.personal-knowledge"],
+    outcome: outcome === "answered" ? "completed" : outcome === "rate_limited" || outcome === "invalid_request" ? "denied" : "failed",
+    occurredAt: new Date().toISOString(),
+    metadata: { category: category ?? "unclassified", resultCount, outcome, latencyMs: Date.now() - startedAt, snapshotVersion: runtime.ingestion.getActiveSnapshotInfo()?.sourceCommit?.slice(0, 12) ?? "unavailable" },
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -46,6 +46,7 @@ export type PersonalEvidenceItem = EvidenceItem & {
     sourceUrl: string;
     sourcePath: string;
     headingId?: string;
+    sectionTitle?: string;
     contentHash: string;
     sourceCommit?: string;
   };
@@ -77,7 +78,7 @@ export class GovernedPersonalKnowledgePlanner {
     const limit = request.limit ?? 10;
     if (!Number.isInteger(limit) || limit < 1 || limit > 25) throw new PersonalKnowledgeQueryError("INVALID_REQUEST", "Personal Knowledge query limit must be an integer from 1 to 25.");
     const rawSeed = operation === "show-neighbors" ? request.canonicalId ?? parsed.value : request.concept ?? parsed.value;
-    const seed = operation === "show-neighbors" ? repository.getById(rawSeed) : resolveConcept(repository, rawSeed);
+    const seed = operation === "show-neighbors" ? resolveAny(repository, rawSeed) : resolveConcept(repository, rawSeed);
     if (!seed) throw new PersonalKnowledgeQueryError("EVIDENCE_INSUFFICIENT", `No governed public seed object matches: ${rawSeed || "empty"}.`);
     return {
       id: `personal-query-plan.${randomUUID()}`,
@@ -139,6 +140,9 @@ function parseQuestion(question: string): { operation: string; value: string } {
     ["find-projects-related-to", /^find\s+projects\s+related\s+to\s+(.+)$/i],
     ["find-documents-related-to", /^find\s+documents\s+related\s+to\s+(.+)$/i],
     ["show-neighbors", /^show\s+neighbors\s+of\s+([a-z0-9.-]+)$/i],
+    ["find-projects-related-to", /^what\s+projects\s+(?:relate|are\s+related)\s+to\s+(.+)$/i],
+    ["find-documents-related-to", /^which\s+(?:essays|documents|content)\s+(?:discuss|relate\s+to)\s+(.+)$/i],
+    ["show-neighbors", /^show\s+content\s+connected\s+to\s+(?:the\s+)?(.+)$/i],
   ];
   for (const [operation, pattern] of patterns) {
     const match = pattern.exec(trimmed);
@@ -153,6 +157,12 @@ function resolveConcept(repository: SnapshotKnowledgeRepository, value: string):
     return object?.type === "concept" ? object : null;
   }
   return repository.search(value, ["concept"])[0] ?? null;
+}
+
+function resolveAny(repository: SnapshotKnowledgeRepository, value: string): SnapshotObject | null {
+  const direct = repository.getById(value);
+  if (direct) return direct;
+  return repository.search(value)[0] ?? null;
 }
 
 function executePlan(repository: SnapshotKnowledgeRepository, plan: GovernedPersonalQueryPlan): { objects: SnapshotObject[]; relations: SnapshotRelation[] } {
@@ -186,6 +196,7 @@ function buildEvidencePack(repository: SnapshotKnowledgeRepository, plan: Govern
         sourceUrl: provenance.sourceUrl!,
         sourcePath: provenance.sourcePath,
         headingId: provenance.headingId,
+        sectionTitle: provenance.sectionTitle,
         contentHash: provenance.contentHash,
         sourceCommit: repository.snapshot.sourceCommit,
       },
