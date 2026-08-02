@@ -37,6 +37,8 @@ describe("Personal Knowledge read-only API", () => {
     const status = await fetch(`${baseUrl}/status`).then((response) => response.json()) as Record<string, unknown>;
     expect(status).toMatchObject({ available: true, schemaVersion: "0.1.0", objectCount: 28, relationCount: 50 });
     expect(JSON.stringify(status)).not.toContain(process.cwd());
+    expect(status).not.toHaveProperty("artifact");
+    expect(status).not.toHaveProperty("sync");
 
     const response = await fetch(`${baseUrl}/query`, {
       method: "POST",

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -87,13 +87,15 @@ describe("atomic Personal Knowledge promotion", () => {
   });
 
   it("rejects smoke-query failure without creating an active snapshot", async () => {
+    const audit = new InMemoryAgentAuditSink();
     const service = await PersonalKnowledgeSnapshotIngestionService.create({
       runtimeDirectory: mkdtempSync(resolve(tmpdir(), "personal-runtime-")),
-      audit: new InMemoryAgentAuditSink(),
-      smokeQuery: () => { throw new Error("smoke failed"); },
+      audit,
+      additionalSmokeQuery: () => { throw new Error("smoke failed at /private/tmp/personal-secret/candidate.json"); },
     });
     await expect(service.ingestCandidate({ artifactDirectory: fixture })).rejects.toThrow("smoke failed");
     expect(service.getActiveSnapshotInfo()).toBeNull();
+    expect(JSON.stringify(audit.list())).not.toContain("/private/tmp");
   });
 
   it("retains the active repository when atomic pointer promotion fails", async () => {
@@ -111,6 +113,79 @@ describe("atomic Personal Knowledge promotion", () => {
     updateSnapshot(candidate, (snapshot) => { snapshot.objects[0].title = "Rejected version"; });
     rejectPointer = true;
     await expect(service.ingestCandidate({ artifactDirectory: candidate })).rejects.toThrow("atomic pointer failure");
+    expect(service.getActiveSnapshotInfo()?.contentHash).toBe(active.contentHash);
+  });
+
+  it("keeps a committed active version valid when the post-commit audit write fails", async () => {
+    const recorded = new InMemoryAgentAuditSink();
+    const audit = {
+      append: async (event: Parameters<InMemoryAgentAuditSink["append"]>[0]) => {
+        if (event.action === "snapshot_promoted") throw new Error("audit storage unavailable");
+        await recorded.append(event);
+      },
+    };
+    const runtimeDirectory = mkdtempSync(resolve(tmpdir(), "personal-runtime-"));
+    const service = await PersonalKnowledgeSnapshotIngestionService.create({ runtimeDirectory, audit });
+    const promoted = await service.ingestCandidate({ artifactDirectory: fixture });
+    expect(service.getActiveSnapshotInfo()?.contentHash).toBe(promoted.contentHash);
+    expect(recorded.list().map((event) => event.action)).toContain("snapshot_post_commit_audit_degraded");
+    const restarted = await PersonalKnowledgeSnapshotIngestionService.create({ runtimeDirectory, audit: recorded });
+    expect(restarted.getActiveSnapshotInfo()?.contentHash).toBe(promoted.contentHash);
+  });
+
+  it("does not activate an existing version directory unless its governed files revalidate", async () => {
+    const runtimeDirectory = mkdtempSync(resolve(tmpdir(), "personal-runtime-"));
+    const snapshot = JSON.parse(readFileSync(resolve(fixture, SNAPSHOT_PATH), "utf8")) as PersonalKnowledgeSnapshot;
+    const versionDirectory = resolve(runtimeDirectory, "versions", snapshot.contentHash);
+    mkdirSync(resolve(runtimeDirectory, "candidates"), { recursive: true });
+    mkdirSync(resolve(runtimeDirectory, "previous"), { recursive: true });
+    cpSync(fixture, versionDirectory, { recursive: true });
+    writeFileSync(resolve(versionDirectory, "undeclared.txt"), "corrupt");
+    const service = await PersonalKnowledgeSnapshotIngestionService.create({ runtimeDirectory, audit: new InMemoryAgentAuditSink() });
+    await expect(service.ingestCandidate({ artifactDirectory: fixture })).rejects.toThrow("file set");
+    expect(service.getActiveSnapshotInfo()).toBeNull();
+    expect(readdirSync(resolve(runtimeDirectory, "candidates"))).toEqual([]);
+  });
+
+  it("cleans interrupted candidate state on restart without treating it as active", async () => {
+    const runtimeDirectory = mkdtempSync(resolve(tmpdir(), "personal-runtime-"));
+    const interrupted = resolve(runtimeDirectory, "candidates", "interrupted.tmp");
+    mkdirSync(interrupted, { recursive: true });
+    writeFileSync(resolve(interrupted, "partial.json"), "partial");
+    const service = await PersonalKnowledgeSnapshotIngestionService.create({ runtimeDirectory, audit: new InMemoryAgentAuditSink() });
+    expect(service.getActiveSnapshotInfo()).toBeNull();
+    expect(readdirSync(resolve(runtimeDirectory, "candidates"))).toEqual([]);
+  });
+
+  it("keeps the current active version when rollback pointer switching fails", async () => {
+    let writes = 0;
+    let rejectRollback = false;
+    const runtimeDirectory = mkdtempSync(resolve(tmpdir(), "personal-runtime-"));
+    const service = await PersonalKnowledgeSnapshotIngestionService.create({
+      runtimeDirectory,
+      audit: new InMemoryAgentAuditSink(),
+      writeActivePointer: (path, value) => {
+        writes += 1;
+        if (rejectRollback && writes > 2) throw new Error("rollback pointer failure");
+        writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+      },
+    });
+    await service.ingestCandidate({ artifactDirectory: fixture });
+    const secondArtifact = copyArtifact();
+    updateSnapshot(secondArtifact, (snapshot) => { snapshot.objects[0].title = "Second active version"; });
+    const second = await service.ingestCandidate({ artifactDirectory: secondArtifact });
+    rejectRollback = true;
+    await expect(service.rollbackToPrevious()).rejects.toThrow("rollback pointer failure");
+    expect(service.getActiveSnapshotInfo()?.contentHash).toBe(second.contentHash);
+    expect(service.listPreviousSnapshots().length).toBeGreaterThan(0);
+  });
+
+  it("rejects a previous pointer that attempts to escape the immutable versions directory", async () => {
+    const runtimeDirectory = mkdtempSync(resolve(tmpdir(), "personal-runtime-"));
+    const service = await PersonalKnowledgeSnapshotIngestionService.create({ runtimeDirectory, audit: new InMemoryAgentAuditSink() });
+    const active = await service.ingestCandidate({ artifactDirectory: fixture });
+    writeFileSync(resolve(runtimeDirectory, "previous", "unsafe.json"), `${JSON.stringify({ ...active, versionDirectory: "../../outside" })}\n`);
+    await expect(service.rollbackToPrevious()).rejects.toThrow("pointer version identity is invalid");
     expect(service.getActiveSnapshotInfo()?.contentHash).toBe(active.contentHash);
   });
 

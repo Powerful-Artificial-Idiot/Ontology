@@ -17,7 +17,8 @@ MKG_PERSONAL_KNOWLEDGE_RUNTIME_DIR
 ```
 
 Production startup fails closed when remote synchronization is partially
-configured or when synchronization is configured without an admin token.
+configured or when synchronization is configured without an admin token. Use a
+random administration token of at least 24 characters.
 
 ## Dry run
 
@@ -49,8 +50,9 @@ hash, validation, and before/after snapshot output. Check the read-only status:
 curl --fail http://127.0.0.1:<PORT>/api/personal-knowledge/status
 ```
 
-The status response contains active snapshot identity and sanitized sync state,
-but no token, API response body, or local path.
+The unauthenticated status response contains only the public active snapshot
+identity and counts. Artifact IDs, synchronization state, tokens, provider
+responses, and local paths are excluded.
 
 ## Rollback
 
@@ -62,10 +64,11 @@ versions can become active.
 ## Lock recovery
 
 The lock contains an operation ID, start time, operation type, and process ID. A
-lock younger than the configured one-hour threshold must not be removed. A stale
-lock is renamed to a timestamped forensic record before the next operation starts,
-and the recovery is audited. Investigate the service process and audit before
-manually changing any lock file.
+lock younger than the configured one-hour threshold must not be removed. An old
+lock is recovered only after the owning process is confirmed absent; an old lock
+whose process is still alive remains active. A recovered lock is renamed to a
+timestamped forensic record and the recovery is audited. Investigate the service
+process and audit before manually changing any lock file.
 
 ## Invalid active recovery
 

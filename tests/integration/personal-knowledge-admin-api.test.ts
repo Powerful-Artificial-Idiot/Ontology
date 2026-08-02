@@ -38,11 +38,17 @@ async function start(adminToken?: string) {
 }
 
 describe("Personal Knowledge administration API", () => {
+  it("rejects weak configured administration tokens at startup", async () => {
+    await expect(start("short-token")).rejects.toThrow("at least 24 characters");
+  });
+
   it("fails closed when administration is not configured and rejects invalid tokens", async () => {
     const unavailable = await start();
     expect((await fetch(`${unavailable}/admin/history`)).status).toBe(503);
     const configured = await start("admin-token-at-least-16-chars");
     expect((await fetch(`${configured}/admin/history`, { headers: { Authorization: "Bearer wrong-token" } })).status).toBe(401);
+    expect((await fetch(`${configured}/admin/history`, { headers: { Authorization: "Basic admin-token-at-least-16-chars" } })).status).toBe(401);
+    expect((await fetch(`${configured}/admin/history`)).status).toBe(401);
   });
 
   it("allows an authenticated dry-run with strict immutable request fields", async () => {
@@ -55,6 +61,16 @@ describe("Personal Knowledge administration API", () => {
     expect(await response.json()).toMatchObject({ dryRun: true, promotion: "dry-run", activeBefore: null, activeAfter: null });
     const history = await fetch(`${baseUrl}/admin/history`, { headers });
     expect(history.status).toBe(200);
+
+    const invalidJson = await fetch(`${baseUrl}/admin/sync`, { method: "POST", headers, body: "{" });
+    expect(invalidJson.status).toBe(400);
+    const oversized = await fetch(`${baseUrl}/admin/sync`, { method: "POST", headers, body: JSON.stringify({ commitSha: sourceCommit, padding: "x".repeat(17_000) }) });
+    expect(oversized.status).toBe(400);
+    const separateBaseUrl = await start("admin-token-at-least-16-chars");
+    const missingMediaType = await fetch(`${separateBaseUrl}/admin/sync`, { method: "POST", headers: { Authorization: headers.Authorization }, body: JSON.stringify({ commitSha: sourceCommit }) });
+    expect(missingMediaType.status).toBe(415);
+    const rollbackFields = await fetch(`${separateBaseUrl}/admin/rollback`, { method: "POST", headers, body: JSON.stringify({ path: "/tmp/unsafe" }) });
+    expect(rollbackFields.status).toBe(400);
   });
 
   it("rate limits administration attempts", async () => {

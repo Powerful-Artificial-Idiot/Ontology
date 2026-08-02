@@ -6,8 +6,8 @@ Phase 2C keeps the Personal website and Manufacturing Graph Explorer in separate
 
 - GitHub App installation token is the preferred production credential. A fine-grained PAT scoped only to `MyWay` Actions read access is a transition option.
 - Selection requires an immutable full commit SHA or explicit run/artifact identity.
-- Archive size, entry count, expanded size, path traversal, symbolic links, redirects, content type, timeout, and authentication scope are bounded.
-- Validation order is checksums, schema hash, manifest, snapshot schema/version/content hash, source commit, diagnostics, repository reconstruction, and smoke query.
+- Archive size, entry count, per-entry size, expanded size, compression ratio, duplicate and portable-colliding names, traversal, special files, redirects, content length, timeout, and authentication scope are bounded before extraction writes begin.
+- Validation order is immutable archive identity, safe extraction, exact governed file set, checksums, schema hash, snapshot and manifest parsing, snapshot schema/version/content hash, diagnostics and repository reconstruction, manifest/source-commit identity, citation-gated smoke query, persisted-version revalidation, then promotion.
 - Candidate promotion uses the existing atomic active/previous model. A filesystem lock serializes sync and rollback, and restart recovery validates active before loading it.
 - CLI and authenticated administration operations are documented in `docs/personal-knowledge-sync-runbook.md`.
 
@@ -21,7 +21,9 @@ Content-Type: application/json
 { "query": "What projects relate to Knowledge Engineering?", "limit": 8 }
 ```
 
-Contract `1.0.0` is defined in `packages/personal-knowledge-query-contract`. The portal pins a byte-identical JSON Schema fixture by SHA-256.
+Contract `1.0.0` is defined in `packages/personal-knowledge-query-contract`. The portal pins a semantically identical JSON Schema fixture by deterministic JSON hash; formatting differences do not affect the hash.
+
+Breaking request or response changes require a major version. Backward-compatible optional fields or variants require a minor version and a coordinated consumer update; clarifications without semantic change use a patch version. The current `1.0.0` browser guard fails closed on unknown fields and versions so internal fields cannot cross the public boundary.
 
 Controls:
 

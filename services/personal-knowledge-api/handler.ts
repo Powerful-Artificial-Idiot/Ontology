@@ -31,6 +31,7 @@ export type PersonalKnowledgeApiRuntime = {
 };
 
 export function createPersonalKnowledgeApiHandler(runtime: PersonalKnowledgeApiRuntime) {
+  if (runtime.adminToken && runtime.adminToken.length < 24) throw new Error("Personal Knowledge administration token must contain at least 24 characters.");
   const adminAttempts = new Map<string, { count: number; resetAt: number }>();
   const publicAttempts = new Map<string, { count: number; resetAt: number }>();
   return async (request: IncomingMessage, response: ServerResponse, traceId: string): Promise<void> => {
@@ -41,13 +42,12 @@ export function createPersonalKnowledgeApiHandler(runtime: PersonalKnowledgeApiR
       const info = runtime.ingestion.getActiveSnapshotInfo();
       return send(response, 200, {
         available: Boolean(info),
-        ...(info ?? {}),
-        sync: runtime.synchronization?.getStatus() ?? { inProgress: false },
+        ...(info ? publicSnapshot(info) : {}),
       }, traceId);
     }
     if (path === "public-query") {
       if (request.method !== "POST") return send(response, 405, { error: { code: "METHOD_NOT_ALLOWED", message: "Use POST for public knowledge queries." }, traceId }, traceId, { Allow: "POST" });
-      const clientKey = request.socket.remoteAddress ?? "unknown";
+      const clientKey = publicClientKey(request);
       if (!consumeRateLimit(publicAttempts, clientKey, runtime.publicQueryRateLimit ?? 20, 60_000)) {
         await recordPublicAudit(runtime, traceId, "rate_limited", 0, Date.now(), undefined);
         return send(response, 429, { error: { code: "RATE_LIMITED", message: "Public knowledge query rate limit exceeded." }, traceId }, traceId, { "Retry-After": "60" });
@@ -126,9 +126,20 @@ export function createPersonalKnowledgeApiHandler(runtime: PersonalKnowledgeApiR
       if (!consumeRateLimit(adminAttempts, clientKey, 5, 60_000)) return send(response, 429, { error: { code: "RATE_LIMITED", message: "Personal Knowledge administration rate limit exceeded." }, traceId }, traceId);
       if (!validAdminAuthorization(request.headers.authorization, runtime.adminToken)) return send(response, 401, { error: { code: "ADMIN_AUTH_REQUIRED", message: "A valid internal administration token is required." }, traceId }, traceId);
       if (path === "admin/history" && request.method === "GET") return send(response, 200, { snapshots: runtime.ingestion.listPreviousSnapshots() }, traceId);
-      if (path === "admin/rollback" && request.method === "POST") return send(response, 200, { active: await runtime.synchronization.rollback() }, traceId);
+      if (path === "admin/rollback" && request.method === "POST") {
+        const body = await readAdminBody(request, 16 * 1024).catch(() => undefined);
+        if (!body || Object.keys(body).length) return send(response, 400, { error: { code: "INVALID_ROLLBACK_REQUEST", message: "Rollback accepts only an empty JSON object or an empty body." }, traceId }, traceId);
+        try {
+          return send(response, 200, { active: await runtime.synchronization.rollback() }, traceId);
+        } catch (error) {
+          const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "ROLLBACK_FAILED";
+          return send(response, code === "SYNC_IN_PROGRESS" ? 409 : 422, { error: { code, message: "Personal Knowledge rollback did not complete." }, traceId }, traceId);
+        }
+      }
       if (path === "admin/sync" && request.method === "POST") {
-        const body = await readBody(request, 16 * 1024);
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) return send(response, 415, { error: { code: "UNSUPPORTED_MEDIA_TYPE", message: "Content-Type must be application/json." }, traceId }, traceId);
+        const body = await readAdminBody(request, 16 * 1024).catch(() => undefined);
+        if (!body) return send(response, 400, { error: { code: "INVALID_SYNC_REQUEST", message: "Request body must be valid JSON within 16 KB." }, traceId }, traceId);
         const validation = validateSyncRequest(body);
         if (validation.error) return send(response, 400, { error: { code: "INVALID_SYNC_REQUEST", message: validation.error }, traceId }, traceId);
         try {
@@ -190,6 +201,22 @@ async function readBody(request: IncomingMessage, limit: number): Promise<unknow
   }
 }
 
+async function readAdminBody(request: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    const value = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += value.length;
+    if (bytes > limit) throw new Error("ADMIN_BODY_TOO_LARGE");
+    chunks.push(value);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  const value: unknown = JSON.parse(text);
+  if (!isRecord(value)) throw new Error("ADMIN_BODY_INVALID");
+  return value;
+}
+
 function validAdminAuthorization(header: string | undefined, expected: string): boolean {
   if (!header?.startsWith("Bearer ")) return false;
   const supplied = Buffer.from(header.slice(7));
@@ -206,6 +233,15 @@ function consumeRateLimit(store: Map<string, { count: number; resetAt: number }>
   }
   current.count += 1;
   return current.count <= maximum;
+}
+
+function publicClientKey(request: IncomingMessage): string {
+  const remoteAddress = request.socket.remoteAddress ?? "unknown";
+  if (remoteAddress !== "127.0.0.1" && remoteAddress !== "::1" && remoteAddress !== "::ffff:127.0.0.1") return remoteAddress;
+  const forwarded = request.headers["x-forwarded-for"];
+  const value = Array.isArray(forwarded) ? forwarded.at(-1) : forwarded?.split(",").at(-1);
+  const candidate = value?.trim();
+  return candidate && /^[a-f0-9:.]{3,64}$/iu.test(candidate) ? candidate : remoteAddress;
 }
 
 function validateSyncRequest(value: unknown): { selector?: { commitSha?: string; workflowRunId?: number; artifactId?: number }; dryRun: boolean; error?: string } {

@@ -84,6 +84,7 @@ describe("public Personal Knowledge query API", () => {
     expect((await post(baseUrl, { query: "find content about Knowledge Engineering" })).status).toBe(200);
     expect((await post(baseUrl, { query: "find content about Knowledge Engineering" })).status).toBe(200);
     expect((await post(baseUrl, { query: "find content about Knowledge Engineering" })).status).toBe(429);
+    expect((await post(baseUrl, { query: "find content about Knowledge Engineering" }, { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.8" })).status).toBe(200);
 
     const separate = await start();
     const oversized = await fetch(separate.baseUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: `{"query":"${"a".repeat(17_000)}"}` });

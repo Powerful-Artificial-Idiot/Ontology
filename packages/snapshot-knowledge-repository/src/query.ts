@@ -111,7 +111,7 @@ export class PersonalKnowledgeQueryService {
       if (!repository) throw new PersonalKnowledgeQueryError("SNAPSHOT_UNAVAILABLE", "No validated Personal Knowledge Snapshot is active.");
       const plan = this.planner.plan(request, repository);
       const result = executePlan(repository, plan);
-      const evidencePack = buildEvidencePack(repository, plan, result.objects);
+      const evidencePack = buildEvidencePack(repository, plan, result);
       const answer = composeAnswer(plan, evidencePack);
       const citationValidation = await this.citationValidator.validate(answer, evidencePack);
       if (citationValidation.status !== "passed") {
@@ -131,6 +131,17 @@ export class PersonalKnowledgeQueryService {
   private async record(action: string, outcome: AgentAuditEvent["outcome"], traceId: string, actorId: string, metadata: AgentAuditEvent["metadata"] = {}): Promise<void> {
     await this.audit.append({ id: `audit.personal.${randomUUID()}`, traceId, actorId, action, resourceIds: ["domain.personal-knowledge"], outcome, occurredAt: new Date().toISOString(), metadata });
   }
+}
+
+export async function validatePersonalKnowledgeSmokeQuery(repository: SnapshotKnowledgeRepository, citationValidator: CitationValidator = new StrictCitationValidator()): Promise<void> {
+  const planner = new GovernedPersonalKnowledgePlanner();
+  const plan = planner.plan({ domain: PERSONAL_KNOWLEDGE_DOMAIN, question: "Find content about Knowledge Engineering.", limit: 1 }, repository);
+  const result = executePlan(repository, plan);
+  const evidencePack = buildEvidencePack(repository, plan, result);
+  const answer = composeAnswer(plan, evidencePack);
+  if (!evidencePack.items.length) throw new Error("Personal Knowledge Snapshot smoke query returned no governed evidence.");
+  const validation = await citationValidator.validate(answer, evidencePack);
+  if (validation.status !== "passed") throw new Error("Personal Knowledge Snapshot smoke query citation validation failed.");
 }
 
 function parseQuestion(question: string): { operation: string; value: string } {
@@ -174,16 +185,19 @@ function executePlan(repository: SnapshotKnowledgeRepository, plan: GovernedPers
   return { objects, relations: result.relations.filter((relation) => visible.has(relation.from === plan.seedId ? relation.to : relation.from)) };
 }
 
-function buildEvidencePack(repository: SnapshotKnowledgeRepository, plan: GovernedPersonalQueryPlan, objects: SnapshotObject[]): EvidencePack & { items: PersonalEvidenceItem[] } {
+function buildEvidencePack(repository: SnapshotKnowledgeRepository, plan: GovernedPersonalQueryPlan, result: { objects: SnapshotObject[]; relations: SnapshotRelation[] }): EvidencePack & { items: PersonalEvidenceItem[] } {
   const claimId = `claim.personal.${plan.id}`;
-  const items = objects.map((object): PersonalEvidenceItem => {
+  const items = result.objects.map((object): PersonalEvidenceItem => {
     const provenance = object.provenance;
+    const relation = result.relations.find((candidate) => candidate.from === object.id || candidate.to === object.id);
     const locator = provenance.headingId ? `${provenance.sourcePath}#${provenance.headingId}` : provenance.sourcePath;
     return {
       id: `evidence.personal.${plan.id}.${object.id}`,
       kind: "graph",
       title: object.title,
-      excerpt: `${object.title}${object.summary ? `: ${object.summary}` : ""}`,
+      excerpt: relation
+        ? `The published snapshot records ${relation.type} between ${object.id} and ${plan.seedId}. ${object.title}${object.summary ? `: ${object.summary}` : ""}`
+        : `${object.title}${object.summary ? `: ${object.summary}` : ""}`,
       source: { sourceType: "personal-knowledge-snapshot", sourceId: object.id, sourceSystem: "personal-website", locator },
       linkedEntityIds: [plan.seedId, object.id],
       supportsClaimIds: [claimId],

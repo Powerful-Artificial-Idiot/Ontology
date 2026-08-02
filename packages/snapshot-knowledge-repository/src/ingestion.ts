@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { AgentAuditEvent } from "../../knowledge-contracts/src/index";
 import type { AgentAuditSink } from "../../agent-core/src/index";
@@ -12,6 +12,7 @@ import {
   SNAPSHOT_PATH,
   type PersonalKnowledgeArtifactSource,
 } from "./artifact";
+import { validatePersonalKnowledgeSmokeQuery } from "./query";
 
 export type ActivePersonalKnowledgeSnapshotInfo = {
   schemaVersion: string;
@@ -40,7 +41,7 @@ export type PersonalKnowledgeIngestionOptions = {
   runtimeDirectory: string;
   audit: AgentAuditSink;
   now?: () => Date;
-  smokeQuery?: (repository: SnapshotKnowledgeRepository) => void | Promise<void>;
+  additionalSmokeQuery?: (repository: SnapshotKnowledgeRepository) => void | Promise<void>;
   writeActivePointer?: (path: string, value: ActivePointer) => void;
 };
 
@@ -55,6 +56,7 @@ export class PersonalKnowledgeSnapshotIngestionService {
   static async create(options: PersonalKnowledgeIngestionOptions): Promise<PersonalKnowledgeSnapshotIngestionService> {
     const service = new PersonalKnowledgeSnapshotIngestionService(options);
     ["candidates", "versions", "previous"].forEach((name) => mkdirSync(resolve(options.runtimeDirectory, name), { recursive: true }));
+    for (const name of readdirSync(resolve(options.runtimeDirectory, "candidates"))) rmSync(resolve(options.runtimeDirectory, "candidates", name), { recursive: true, force: true });
     await service.restoreActiveWithRecovery();
     return service;
   }
@@ -71,7 +73,11 @@ export class PersonalKnowledgeSnapshotIngestionService {
     return readdirSync(resolve(this.options.runtimeDirectory, "previous"))
       .filter((name) => name.endsWith(".json"))
       .sort().reverse()
-      .map((name) => JSON.parse(readFileSync(resolve(this.options.runtimeDirectory, "previous", name), "utf8")) as ActivePointer)
+      .map((name) => {
+        const pointer = JSON.parse(readFileSync(resolve(this.options.runtimeDirectory, "previous", name), "utf8")) as ActivePointer;
+        validatePointer(pointer);
+        return pointer;
+      })
       .map(({ versionDirectory: _versionDirectory, ...info }) => info);
   }
 
@@ -81,9 +87,14 @@ export class PersonalKnowledgeSnapshotIngestionService {
     try {
       const artifact = loadPersonalKnowledgeArtifact(source);
       await this.audit("snapshot_validation_passed", "completed", traceId, { contentHash: artifact.snapshot.contentHash });
-      await (this.options.smokeQuery?.(artifact.repository) ?? this.defaultSmokeQuery(artifact.repository));
+      await this.defaultSmokeQuery(artifact.repository);
+      await this.options.additionalSmokeQuery?.(artifact.repository);
       const versionDirectory = resolve(this.options.runtimeDirectory, "versions", artifact.snapshot.contentHash);
       if (!existsSync(versionDirectory)) this.persistVersion(versionDirectory, artifact.rootDirectory);
+      const persistedArtifact = loadPersonalKnowledgeArtifact({ artifactDirectory: versionDirectory });
+      if (persistedArtifact.snapshot.contentHash !== artifact.snapshot.contentHash) throw new Error("Persisted Personal Knowledge version does not match the validated candidate.");
+      await this.defaultSmokeQuery(persistedArtifact.repository);
+      await this.options.additionalSmokeQuery?.(persistedArtifact.repository);
       const loadedAt = this.now().toISOString();
       const pointer: ActivePointer = {
         schemaVersion: artifact.snapshot.schemaVersion,
@@ -98,8 +109,8 @@ export class PersonalKnowledgeSnapshotIngestionService {
       const previous = this.readActivePointer();
       if (previous && previous.contentHash !== pointer.contentHash) this.persistPrevious(previous);
       this.writePointer(pointer);
-      this.active = { info: withoutDirectory(pointer), repository: artifact.repository };
-      await this.audit("snapshot_promoted", "completed", traceId, { contentHash: pointer.contentHash });
+      this.active = { info: withoutDirectory(pointer), repository: persistedArtifact.repository };
+      await this.postCommitAudit("snapshot_promoted", traceId, { contentHash: pointer.contentHash });
       return { ...this.active.info };
     } catch (error) {
       await this.audit("snapshot_validation_failed", "failed", traceId, { reason: safeReason(error) });
@@ -115,17 +126,19 @@ export class PersonalKnowledgeSnapshotIngestionService {
     if (!files.length) throw new Error("No validated previous Personal Knowledge Snapshot is available.");
     const previousPath = resolve(this.options.runtimeDirectory, "previous", files[0]);
     const target = JSON.parse(readFileSync(previousPath, "utf8")) as ActivePointer;
+    validatePointer(target);
     try {
       const versionRoot = resolve(this.options.runtimeDirectory, "versions", target.versionDirectory);
       const artifact = loadPersonalKnowledgeArtifact({ artifactDirectory: versionRoot });
-      await (this.options.smokeQuery?.(artifact.repository) ?? this.defaultSmokeQuery(artifact.repository));
+      await this.defaultSmokeQuery(artifact.repository);
+      await this.options.additionalSmokeQuery?.(artifact.repository);
       const current = this.readActivePointer();
       if (current) this.persistPrevious(current);
       const pointer = { ...target, loadedAt: this.now().toISOString() };
       this.writePointer(pointer);
       this.active = { info: withoutDirectory(pointer), repository: artifact.repository };
       unlinkSync(previousPath);
-      await this.audit("snapshot_rollback_completed", "completed", traceId, { contentHash: pointer.contentHash });
+      await this.postCommitAudit("snapshot_rollback_completed", traceId, { contentHash: pointer.contentHash });
       return { ...this.active.info };
     } catch (error) {
       await this.audit("snapshot_rejected", "failed", traceId, { reason: safeReason(error) });
@@ -148,6 +161,7 @@ export class PersonalKnowledgeSnapshotIngestionService {
     for (const name of previousFiles) {
       try {
         const previous = JSON.parse(readFileSync(resolve(this.options.runtimeDirectory, "previous", name), "utf8")) as ActivePointer;
+        validatePointer(previous);
         const repository = await this.loadVersion(previous);
         const recovered = { ...previous, loadedAt: this.now().toISOString() };
         this.writePointer(recovered);
@@ -164,28 +178,37 @@ export class PersonalKnowledgeSnapshotIngestionService {
 
   private async loadVersion(pointer: ActivePointer): Promise<SnapshotKnowledgeRepository> {
     const artifact = loadPersonalKnowledgeArtifact({ artifactDirectory: resolve(this.options.runtimeDirectory, "versions", pointer.versionDirectory) });
-    await (this.options.smokeQuery?.(artifact.repository) ?? this.defaultSmokeQuery(artifact.repository));
+    await this.defaultSmokeQuery(artifact.repository);
+    await this.options.additionalSmokeQuery?.(artifact.repository);
     if (artifact.snapshot.contentHash !== pointer.contentHash) throw new Error("Active Personal Knowledge pointer content hash mismatch.");
     return artifact.repository;
   }
 
-  private defaultSmokeQuery(repository: SnapshotKnowledgeRepository): void {
-    if (!repository.getById("concept.knowledge-engineering")) throw new Error("Personal Knowledge Snapshot smoke query did not resolve concept.knowledge-engineering.");
+  private defaultSmokeQuery(repository: SnapshotKnowledgeRepository): Promise<void> {
+    return validatePersonalKnowledgeSmokeQuery(repository);
   }
 
   private persistVersion(versionDirectory: string, sourceRoot: string): void {
     const temporary = resolve(this.options.runtimeDirectory, "candidates", `${randomUUID()}.tmp`);
-    for (const path of [SNAPSHOT_PATH, MANIFEST_PATH, CHECKSUMS_PATH, SCHEMA_PATH]) {
-      const target = resolve(temporary, path);
-      mkdirSync(dirname(target), { recursive: true });
-      copyFileSync(resolve(sourceRoot, path), target);
+    try {
+      for (const path of [SNAPSHOT_PATH, MANIFEST_PATH, CHECKSUMS_PATH, SCHEMA_PATH]) {
+        const target = resolve(temporary, path);
+        mkdirSync(dirname(target), { recursive: true });
+        copyFileSync(resolve(sourceRoot, path), target);
+      }
+      renameSync(temporary, versionDirectory);
+    } catch (error) {
+      rmSync(temporary, { recursive: true, force: true });
+      throw error;
     }
-    renameSync(temporary, versionDirectory);
   }
 
   private readActivePointer(): ActivePointer | null {
     const path = resolve(this.options.runtimeDirectory, "active.json");
-    return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as ActivePointer : null;
+    if (!existsSync(path)) return null;
+    const pointer = JSON.parse(readFileSync(path, "utf8")) as ActivePointer;
+    validatePointer(pointer);
+    return pointer;
   }
 
   private writePointer(pointer: ActivePointer): void {
@@ -198,7 +221,10 @@ export class PersonalKnowledgeSnapshotIngestionService {
 
   private persistPrevious(pointer: ActivePointer): void {
     const name = `${this.now().toISOString().replace(/:/g, "-")}-${pointer.contentHash}.json`;
-    writeFileSync(resolve(this.options.runtimeDirectory, "previous", name), `${JSON.stringify(pointer, null, 2)}\n`, "utf8");
+    const path = resolve(this.options.runtimeDirectory, "previous", name);
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(pointer, null, 2)}\n`, "utf8");
+    renameSync(temporary, path);
   }
 
   private async audit(action: string, outcome: AgentAuditEvent["outcome"], traceId: string, metadata: AgentAuditEvent["metadata"] = {}): Promise<void> {
@@ -212,6 +238,14 @@ export class PersonalKnowledgeSnapshotIngestionService {
       occurredAt: this.now().toISOString(),
       metadata,
     });
+  }
+
+  private async postCommitAudit(action: string, traceId: string, metadata: AgentAuditEvent["metadata"]): Promise<void> {
+    try {
+      await this.audit(action, "completed", traceId, metadata);
+    } catch (error) {
+      await this.audit("snapshot_post_commit_audit_degraded", "failed", traceId, { action, reason: safeReason(error) }).catch(() => undefined);
+    }
   }
 }
 
@@ -228,5 +262,15 @@ function withoutDirectory(pointer: ActivePointer): ActivePersonalKnowledgeSnapsh
 }
 
 function safeReason(error: unknown): string {
-  return (error instanceof Error ? error.message : "unknown error").replace(/\/(?:Users|home|opt|var)\/[^\s]+/g, "[path]").slice(0, 240);
+  return (error instanceof Error ? error.message : "unknown error")
+    .replace(/\/(?:Users|home|opt|var|private|tmp)(?:\/[^\s:]+)+/gu, "[path]")
+    .replace(/[A-Za-z]:\\[^\s]+/gu, "[path]")
+    .slice(0, 240);
+}
+
+function validatePointer(pointer: ActivePointer): void {
+  if (!/^[a-f0-9]{64}$/u.test(pointer.contentHash) || pointer.versionDirectory !== pointer.contentHash) throw new Error("Personal Knowledge pointer version identity is invalid.");
+  if (!/^\d+\.\d+\.\d+$/u.test(pointer.schemaVersion) || !Number.isSafeInteger(pointer.objectCount) || pointer.objectCount < 0 || !Number.isSafeInteger(pointer.relationCount) || pointer.relationCount < 0) throw new Error("Personal Knowledge pointer metadata is invalid.");
+  if (pointer.sourceCommit !== undefined && !/^[a-f0-9]{40}$/u.test(pointer.sourceCommit)) throw new Error("Personal Knowledge pointer source commit is invalid.");
+  if (pointer.artifact && (pointer.artifact.sourceCommit !== pointer.sourceCommit || !Number.isSafeInteger(pointer.artifact.workflowRunId) || pointer.artifact.workflowRunId < 1 || !Number.isSafeInteger(pointer.artifact.artifactId) || pointer.artifact.artifactId < 1 || !/^[a-f0-9]{64}$/u.test(pointer.artifact.archiveSha256))) throw new Error("Personal Knowledge pointer artifact identity is invalid.");
 }

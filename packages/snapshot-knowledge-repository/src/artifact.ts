@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import {
   PERSONAL_KNOWLEDGE_SCHEMA_SHA256,
@@ -54,8 +54,26 @@ function artifactRoot(source: PersonalKnowledgeArtifactSource): string {
 
 function requireFile(root: string, path: string): string {
   const resolved = resolve(root, path);
-  if (relative(root, resolved).startsWith("..") || !existsSync(resolved)) throw new Error(`Personal Knowledge artifact file is missing: ${path}`);
+  if (relative(root, resolved).startsWith("..") || !existsSync(resolved) || !lstatSync(resolved).isFile()) throw new Error(`Personal Knowledge artifact file is missing: ${path}`);
   return readFileSync(resolved, "utf8");
+}
+
+function validateArtifactFileSet(root: string): void {
+  if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new Error("Personal Knowledge artifact file is missing: artifact root");
+  const expected = [SNAPSHOT_PATH, MANIFEST_PATH, CHECKSUMS_PATH, SCHEMA_PATH].sort();
+  const actual: string[] = [];
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = resolve(directory, entry.name);
+      const artifactPath = relative(root, path).replace(/\\/gu, "/");
+      if (entry.isSymbolicLink()) throw new Error(`Personal Knowledge artifact may not contain symbolic links: ${artifactPath}`);
+      if (entry.isDirectory()) visit(path);
+      else if (entry.isFile()) actual.push(artifactPath);
+      else throw new Error(`Personal Knowledge artifact contains an unsupported file type: ${artifactPath}`);
+    }
+  };
+  visit(root);
+  if (JSON.stringify(actual.sort()) !== JSON.stringify(expected)) throw new Error("Personal Knowledge artifact file set does not match the governed contract.");
 }
 
 function parseJson<T>(bytes: string, name: string): T {
@@ -97,6 +115,7 @@ function validateManifest(manifest: PersonalKnowledgeArtifactManifest, snapshot:
 
 export function loadPersonalKnowledgeArtifact(source: PersonalKnowledgeArtifactSource): LoadedPersonalKnowledgeArtifact {
   const rootDirectory = artifactRoot(source);
+  validateArtifactFileSet(rootDirectory);
   const files = {
     [SNAPSHOT_PATH]: requireFile(rootDirectory, SNAPSHOT_PATH),
     [MANIFEST_PATH]: requireFile(rootDirectory, MANIFEST_PATH),

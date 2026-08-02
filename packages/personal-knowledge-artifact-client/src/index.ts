@@ -44,6 +44,8 @@ export type PersonalKnowledgeArtifactClientOptions = {
   timeoutMs?: number;
   maximumArchiveBytes?: number;
   maximumExtractedBytes?: number;
+  maximumEntryBytes?: number;
+  maximumCompressionRatio?: number;
   temporaryRoot?: string;
 };
 
@@ -63,6 +65,8 @@ export class GitHubPersonalKnowledgeArtifactClient {
   private readonly timeoutMs: number;
   private readonly maximumArchiveBytes: number;
   private readonly maximumExtractedBytes: number;
+  private readonly maximumEntryBytes: number;
+  private readonly maximumCompressionRatio: number;
 
   constructor(private readonly options: PersonalKnowledgeArtifactClientOptions) {
     if (!options.token.trim()) throw new PersonalKnowledgeArtifactClientError("GITHUB_TOKEN_MISSING", "A GitHub artifact read token is required.");
@@ -74,6 +78,8 @@ export class GitHubPersonalKnowledgeArtifactClient {
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.maximumArchiveBytes = boundedSize(options.maximumArchiveBytes ?? 25 * 1024 * 1024, 25 * 1024 * 1024, "archive");
     this.maximumExtractedBytes = boundedSize(options.maximumExtractedBytes ?? 50 * 1024 * 1024, 100 * 1024 * 1024, "extracted artifact");
+    this.maximumEntryBytes = boundedSize(options.maximumEntryBytes ?? 10 * 1024 * 1024, this.maximumExtractedBytes, "artifact entry");
+    this.maximumCompressionRatio = boundedRatio(options.maximumCompressionRatio ?? 200);
   }
 
   async resolve(selector: PersonalKnowledgeArtifactSelector, signal?: AbortSignal): Promise<ResolvedPersonalKnowledgeArtifact> {
@@ -82,6 +88,7 @@ export class GitHubPersonalKnowledgeArtifactClient {
     if (selector.workflowRunId) {
       run = await this.json<GitHubWorkflowRun>(this.api(`/actions/runs/${selector.workflowRunId}`), signal);
       if (run.status !== "completed" || run.conclusion !== "success") throw new PersonalKnowledgeArtifactClientError("WORKFLOW_RUN_NOT_SUCCESSFUL", "The selected workflow run is not a successful completed run.");
+      if (!run.path || !workflowPathMatches(run.path, this.options.workflow)) throw new PersonalKnowledgeArtifactClientError("WORKFLOW_NOT_ALLOWED", "The selected workflow run does not belong to the configured workflow.");
       if (selector.commitSha && run.head_sha !== selector.commitSha) throw new PersonalKnowledgeArtifactClientError("SOURCE_COMMIT_MISMATCH", "Workflow run source commit does not match the requested commit.");
     } else {
       const commit = selector.commitSha!;
@@ -94,7 +101,7 @@ export class GitHubPersonalKnowledgeArtifactClient {
     const response = await this.json<{ artifacts: GitHubArtifact[] }>(this.api(`/actions/runs/${run.id}/artifacts?per_page=100`), signal);
     const expectedName = `personal-knowledge-snapshot-${run.head_sha.slice(0, 12)}`;
     const candidates = selector.artifactId
-      ? response.artifacts.filter((artifact) => artifact.id === selector.artifactId)
+      ? response.artifacts.filter((artifact) => artifact.id === selector.artifactId && artifact.name === expectedName)
       : response.artifacts.filter((artifact) => artifact.name === expectedName && !artifact.expired);
     if (candidates.length === 0) throw new PersonalKnowledgeArtifactClientError("ARTIFACT_NOT_FOUND", "No governed snapshot artifact matches the immutable selector.");
     if (candidates.length > 1) throw new PersonalKnowledgeArtifactClientError("ARTIFACT_AMBIGUOUS", "Multiple snapshot artifacts match; specify an artifact ID.");
@@ -118,17 +125,24 @@ export class GitHubPersonalKnowledgeArtifactClient {
     const root = mkdtempSync(resolve(this.options.temporaryRoot ?? tmpdir(), "personal-knowledge-artifact-"));
     const archivePath = resolve(root, "artifact.zip");
     const artifactDirectory = resolve(root, "extracted");
+    const downloadController = new AbortController();
+    const timeout = setTimeout(() => downloadController.abort(new Error("request timeout")), this.timeoutMs);
+    const abort = () => downloadController.abort(signal?.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     mkdirSync(artifactDirectory, { recursive: true });
     try {
-      const response = await this.requestFollowingRedirects(resolved.archiveDownloadUrl, signal);
+      const response = await this.requestFollowingRedirects(resolved.archiveDownloadUrl, downloadController.signal);
       const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
       if (contentType !== "application/zip" && contentType !== "application/octet-stream") throw new PersonalKnowledgeArtifactClientError("INVALID_CONTENT_TYPE", "GitHub artifact response is not a ZIP archive.");
-      const declaredLength = Number(response.headers.get("content-length") ?? 0);
-      if (declaredLength > this.maximumArchiveBytes) throw new PersonalKnowledgeArtifactClientError("ARTIFACT_TOO_LARGE", "Downloaded artifact exceeds the configured archive size limit.");
+      const declaredLengthHeader = response.headers.get("content-length");
+      const declaredLength = declaredLengthHeader === null ? undefined : Number(declaredLengthHeader);
+      if (declaredLength !== undefined && (!Number.isSafeInteger(declaredLength) || declaredLength < 0)) throw new PersonalKnowledgeArtifactClientError("INVALID_CONTENT_LENGTH", "Artifact response contains an invalid Content-Length header.");
+      if (declaredLength !== undefined && declaredLength > this.maximumArchiveBytes) throw new PersonalKnowledgeArtifactClientError("ARTIFACT_TOO_LARGE", "Downloaded artifact exceeds the configured archive size limit.");
       if (!response.body) throw new PersonalKnowledgeArtifactClientError("EMPTY_ARCHIVE", "GitHub artifact response has no body.");
-      await writeLimitedBody(response.body, archivePath, this.maximumArchiveBytes, signal);
+      await writeLimitedBody(response.body, archivePath, this.maximumArchiveBytes, downloadController.signal);
       const downloadedBytes = statSync(archivePath).size;
-      await extractZipSafely(archivePath, artifactDirectory, this.maximumExtractedBytes);
+      if (declaredLength !== undefined && downloadedBytes !== declaredLength) throw new PersonalKnowledgeArtifactClientError("CONTENT_LENGTH_MISMATCH", "Artifact response length does not match Content-Length.");
+      await extractZipSafely(archivePath, artifactDirectory, this.maximumExtractedBytes, this.maximumEntryBytes, this.maximumCompressionRatio);
       const archiveSha256 = await hashFile(archivePath);
       return {
         identity: { ...withoutDownloadFields(resolved), archiveSha256 },
@@ -138,7 +152,11 @@ export class GitHubPersonalKnowledgeArtifactClient {
       };
     } catch (error) {
       rmSync(root, { recursive: true, force: true });
+      if (downloadController.signal.aborted && !signal?.aborted && !(error instanceof PersonalKnowledgeArtifactClientError)) throw new PersonalKnowledgeArtifactClientError("GITHUB_TIMEOUT", "GitHub artifact request timed out.");
       throw error;
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
     }
   }
 
@@ -154,16 +172,23 @@ export class GitHubPersonalKnowledgeArtifactClient {
   private async requestFollowingRedirects(url: string, signal?: AbortSignal): Promise<Response> {
     let current = url;
     for (let redirect = 0; redirect <= 3; redirect += 1) {
-      const apiRequest = new URL(current).hostname === new URL(this.apiBaseUrl).hostname;
+      this.validateDownloadUrl(current);
+      const apiRequest = new URL(current).origin === new URL(this.apiBaseUrl).origin;
       const response = await this.request(current, signal, apiRequest, "manual");
       if (![301, 302, 303, 307, 308].includes(response.status)) return response;
       const location = response.headers.get("location");
       if (!location) throw new PersonalKnowledgeArtifactClientError("INVALID_REDIRECT", "Artifact redirect has no location.");
       const target = new URL(location, current);
-      if (target.protocol !== "https:" && target.hostname !== "127.0.0.1") throw new PersonalKnowledgeArtifactClientError("INSECURE_REDIRECT", "Artifact redirect must use HTTPS.");
+      this.validateDownloadUrl(target.toString());
       current = target.toString();
     }
     throw new PersonalKnowledgeArtifactClientError("TOO_MANY_REDIRECTS", "Artifact download exceeded the redirect limit.");
+  }
+
+  private validateDownloadUrl(value: string): void {
+    const target = new URL(value);
+    const localTestTransport = new URL(this.apiBaseUrl).protocol === "http:" && target.protocol === "http:" && target.hostname === "127.0.0.1";
+    if (target.protocol !== "https:" && !localTestTransport) throw new PersonalKnowledgeArtifactClientError("INSECURE_REDIRECT", "Artifact download URLs must use HTTPS.");
   }
 
   private async request(url: string, signal: AbortSignal | undefined, includeAuthorization: boolean, redirect: RequestRedirect = "follow"): Promise<Response> {
@@ -200,26 +225,26 @@ export class GitHubPersonalKnowledgeArtifactClient {
   }
 }
 
-export async function extractZipSafely(archivePath: string, destination: string, maximumExtractedBytes = 50 * 1024 * 1024): Promise<void> {
+export async function extractZipSafely(
+  archivePath: string,
+  destination: string,
+  maximumExtractedBytes = 50 * 1024 * 1024,
+  maximumEntryBytes = 10 * 1024 * 1024,
+  maximumCompressionRatio = 200,
+): Promise<void> {
+  await inspectZipSafely(archivePath, maximumExtractedBytes, maximumEntryBytes, maximumCompressionRatio);
   const zip = await openZip(archivePath);
-  let extractedBytes = 0;
-  let entries = 0;
   try {
     await new Promise<void>((resolvePromise, reject) => {
       const fail = (error: unknown) => {
         zip.close();
-        if (error instanceof Error && error.message.includes("invalid relative path")) reject(new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path."));
+        if (isUnsafeZipPathError(error)) reject(new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path."));
         else reject(error);
       };
       zip.on("error", fail);
       zip.on("end", resolvePromise);
       zip.on("entry", (entry) => {
         try {
-          entries += 1;
-          if (entries > 100) throw new PersonalKnowledgeArtifactClientError("ZIP_ENTRY_LIMIT", "Artifact archive contains too many entries.");
-          validateZipEntry(entry);
-          extractedBytes += entry.uncompressedSize;
-          if (extractedBytes > maximumExtractedBytes) throw new PersonalKnowledgeArtifactClientError("ZIP_EXPANDED_TOO_LARGE", "Expanded artifact exceeds the configured size limit.");
           const target = resolve(destination, entry.fileName);
           if (relative(destination, target).startsWith("..") || isAbsolute(entry.fileName)) throw new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path.");
           if (entry.fileName.endsWith("/")) {
@@ -243,6 +268,49 @@ export async function extractZipSafely(archivePath: string, destination: string,
   }
 }
 
+async function inspectZipSafely(archivePath: string, maximumExtractedBytes: number, maximumEntryBytes: number, maximumCompressionRatio: number): Promise<void> {
+  const zip = await openZip(archivePath);
+  let extractedBytes = 0;
+  let entries = 0;
+  const entryNames = new Set<string>();
+  const portableEntryNames = new Set<string>();
+  try {
+    await new Promise<void>((resolvePromise, reject) => {
+      const fail = (error: unknown) => {
+        zip.close();
+        if (isUnsafeZipPathError(error)) reject(new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path."));
+        else reject(error);
+      };
+      zip.on("error", fail);
+      zip.on("end", resolvePromise);
+      zip.on("entry", (entry) => {
+        try {
+          entries += 1;
+          if (entries > 100) throw new PersonalKnowledgeArtifactClientError("ZIP_ENTRY_LIMIT", "Artifact archive contains too many entries.");
+          validateZipEntry(entry);
+          const normalizedName = entry.fileName.normalize("NFC");
+          const portableName = normalizedName.toLocaleLowerCase("en-US");
+          if (entryNames.has(normalizedName)) throw new PersonalKnowledgeArtifactClientError("ZIP_DUPLICATE_ENTRY", "Artifact archive contains a duplicate entry name.");
+          if (portableEntryNames.has(portableName)) throw new PersonalKnowledgeArtifactClientError("ZIP_CASE_COLLISION", "Artifact archive contains entry names that collide on a case-insensitive filesystem.");
+          entryNames.add(normalizedName);
+          portableEntryNames.add(portableName);
+          if (entry.uncompressedSize > maximumEntryBytes) throw new PersonalKnowledgeArtifactClientError("ZIP_ENTRY_TOO_LARGE", "Artifact archive entry exceeds the configured size limit.");
+          if (entry.uncompressedSize > 0 && entry.compressedSize === 0) throw new PersonalKnowledgeArtifactClientError("ZIP_COMPRESSION_RATIO", "Artifact archive entry has an unsafe compression ratio.");
+          if (entry.compressedSize > 0 && entry.uncompressedSize / entry.compressedSize > maximumCompressionRatio) throw new PersonalKnowledgeArtifactClientError("ZIP_COMPRESSION_RATIO", "Artifact archive entry has an unsafe compression ratio.");
+          extractedBytes += entry.uncompressedSize;
+          if (extractedBytes > maximumExtractedBytes) throw new PersonalKnowledgeArtifactClientError("ZIP_EXPANDED_TOO_LARGE", "Expanded artifact exceeds the configured size limit.");
+          zip.readEntry();
+        } catch (error) {
+          fail(error);
+        }
+      });
+      zip.readEntry();
+    });
+  } finally {
+    zip.close();
+  }
+}
+
 function validateSelector(selector: PersonalKnowledgeArtifactSelector): void {
   if (!selector.commitSha && !selector.workflowRunId && !selector.artifactId) throw new PersonalKnowledgeArtifactClientError("IMMUTABLE_SELECTOR_REQUIRED", "Specify a full commit SHA, workflow run ID, or artifact ID.");
   if (selector.commitSha && !/^[a-f0-9]{40}$/i.test(selector.commitSha)) throw new PersonalKnowledgeArtifactClientError("INVALID_COMMIT_SHA", "Commit SHA must contain 40 hexadecimal characters.");
@@ -250,24 +318,39 @@ function validateSelector(selector: PersonalKnowledgeArtifactSelector): void {
   if (selector.artifactId && !selector.workflowRunId) throw new PersonalKnowledgeArtifactClientError("RUN_ID_REQUIRED", "Artifact ID selection also requires a workflow run ID.");
 }
 
+function workflowPathMatches(runPath: string, configuredWorkflow: string): boolean {
+  const path = runPath.split("@", 1)[0];
+  return path === configuredWorkflow || path.endsWith(`/${configuredWorkflow}`);
+}
+
 function boundedSize(value: number, maximum: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`Configured ${label} size limit must be between 1 and ${maximum} bytes.`);
   return value;
 }
 
+function boundedRatio(value: number): number {
+  if (!Number.isFinite(value) || value < 1 || value > 1_000) throw new Error("Configured ZIP compression ratio must be between 1 and 1000.");
+  return value;
+}
+
 function validateZipEntry(entry: Entry): void {
   const name = entry.fileName;
-  if (!name || name.includes("\\") || name.includes("\0") || name.split("/").includes("..") || name.startsWith("/") || /^[A-Za-z]:/.test(name)) throw new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path.");
+  if (!name || name.includes("\\") || name.includes("\0") || name.split("/").includes("..") || name.startsWith("/") || /^[A-Za-z]:/.test(name) || /%(?:2e|2f|5c)/iu.test(name)) throw new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path.");
   const unixType = (entry.externalFileAttributes >>> 16) & 0xf000;
   if (unixType === 0xa000) throw new PersonalKnowledgeArtifactClientError("ZIP_SYMLINK", "Artifact archive may not contain symbolic links.");
+  if (![0, 0x4000, 0x8000].includes(unixType)) throw new PersonalKnowledgeArtifactClientError("ZIP_SPECIAL_FILE", "Artifact archive may contain only regular files and directories.");
   if (![0, 8].includes(entry.compressionMethod)) throw new PersonalKnowledgeArtifactClientError("ZIP_COMPRESSION_UNSUPPORTED", "Artifact archive uses an unsupported compression method.");
 }
 
 function openZip(path: string): Promise<ZipFile> {
   return new Promise((resolvePromise, reject) => yauzl.open(path, { lazyEntries: true, decodeStrings: true, validateEntrySizes: true, strictFileNames: true }, (error, zip) => {
-    if (error?.message.includes("invalid relative path")) return reject(new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path."));
+    if (isUnsafeZipPathError(error)) return reject(new PersonalKnowledgeArtifactClientError("ZIP_SLIP", "Artifact archive contains an unsafe path."));
     return error || !zip ? reject(error ?? new Error("Invalid ZIP archive.")) : resolvePromise(zip);
   }));
+}
+
+function isUnsafeZipPathError(error: unknown): boolean {
+  return error instanceof Error && /invalid relative path|absolute path|backslash|invalid characters in filename/iu.test(error.message);
 }
 
 async function writeLimitedBody(body: ReadableStream<Uint8Array>, path: string, limit: number, signal?: AbortSignal): Promise<void> {
@@ -277,7 +360,7 @@ async function writeLimitedBody(body: ReadableStream<Uint8Array>, path: string, 
   try {
     while (true) {
       if (signal?.aborted) throw signal.reason;
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithAbort(reader, signal);
       if (done) break;
       total += value.byteLength;
       if (total > limit) throw new PersonalKnowledgeArtifactClientError("ARTIFACT_TOO_LARGE", "Downloaded artifact exceeds the configured archive size limit.");
@@ -286,10 +369,21 @@ async function writeLimitedBody(body: ReadableStream<Uint8Array>, path: string, 
     await new Promise<void>((resolveEnd, reject) => output.end((error?: Error | null) => error ? reject(error) : resolveEnd()));
   } catch (error) {
     output.destroy();
+    await reader.cancel(error).catch(() => undefined);
     throw error;
   } finally {
     reader.releaseLock();
   }
+}
+
+async function readWithAbort(reader: ReadableStreamDefaultReader<Uint8Array>, signal?: AbortSignal): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!signal) return reader.read();
+  if (signal.aborted) throw signal.reason;
+  return await new Promise<ReadableStreamReadResult<Uint8Array>>((resolveRead, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    void reader.read().then(resolveRead, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 async function hashFile(path: string): Promise<string> {

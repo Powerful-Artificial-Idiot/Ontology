@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { InMemoryAgentAuditSink } from "../../packages/agent-core/src/index";
 import {
   computePersonalSnapshotContentHash,
   parsePersonalKnowledgeSnapshot,
@@ -11,6 +12,8 @@ import {
   type PersonalKnowledgeSnapshot,
   type SnapshotProvenance,
 } from "../../packages/snapshot-knowledge-repository/src/index";
+import { PERSONAL_KNOWLEDGE_DOMAIN, PersonalKnowledgeQueryService } from "../../packages/snapshot-knowledge-repository/src/query";
+import type { PersonalKnowledgeSnapshotIngestionService } from "../../packages/snapshot-knowledge-repository/src/ingestion";
 
 function provenance(contentId: string, sourcePath: string): SnapshotProvenance {
   return {
@@ -95,6 +98,21 @@ describe("SnapshotKnowledgeRepository", () => {
     expect(result.entities).toEqual([]);
     expect(result.answer.claims[0]).toMatchObject({ classification: "unknown", citations: [] });
     expect(result.citationValidation.status).toBe("passed");
+  });
+
+  it("excludes non-public and URL-less objects from governed query evidence", async () => {
+    const privateObjects = snapshot.objects.map((object) => object.id === "document.knowledge-system"
+      ? { ...object, provenance: { ...object.provenance, visibility: "non-public" as const, sourceUrl: undefined } }
+      : object);
+    const privateSnapshot = withValidHash({ ...snapshot, objects: privateObjects });
+    const privateRepository = new SnapshotKnowledgeRepository(privateSnapshot);
+    const ingestion = { getActiveRepository: () => privateRepository } as PersonalKnowledgeSnapshotIngestionService;
+    const result = await new PersonalKnowledgeQueryService(ingestion, new InMemoryAgentAuditSink()).query({
+      domain: PERSONAL_KNOWLEDGE_DOMAIN,
+      question: "Find content about Knowledge Engineering.",
+    }, "public-reader");
+    expect(result.evidencePack.items.map((item) => item.personalKnowledge.canonicalId)).not.toContain("document.knowledge-system");
+    expect(result.evidencePack.items.every((item) => item.personalKnowledge.sourceUrl.startsWith("https://"))).toBe(true);
   });
 });
 

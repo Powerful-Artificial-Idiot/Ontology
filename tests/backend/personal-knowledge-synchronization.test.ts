@@ -84,9 +84,23 @@ describe("controlled Personal Knowledge synchronization", () => {
     const context = await setup();
     writeFileSync(resolve(context.runtimeDirectory, "sync.lock"), JSON.stringify({ operationId: "stale", operation: "sync", startedAt: "2026-07-30T00:00:00.000Z", processId: 1 }));
     const now = () => new Date("2026-07-30T02:00:00.000Z");
-    const sync = new PersonalKnowledgeSynchronizationService({ ...context, client: mockClient(), now, staleLockMs: 60 * 60 * 1000 });
+    const sync = new PersonalKnowledgeSynchronizationService({ ...context, client: mockClient(), now, staleLockMs: 60 * 60 * 1000, isProcessAlive: () => false });
     expect((await sync.synchronize({ commitSha: sourceCommit }, true)).promotion).toBe("dry-run");
     expect(context.audit.list().map((event) => event.action)).toContain("snapshot_sync_stale_lock_recovered");
+  });
+
+  it("does not recover an old lock while its owning process is still alive", async () => {
+    const context = await setup();
+    writeFileSync(resolve(context.runtimeDirectory, "sync.lock"), JSON.stringify({ operationId: "active-old", operation: "sync", startedAt: "2026-07-30T00:00:00.000Z", processId: 42 }));
+    const sync = new PersonalKnowledgeSynchronizationService({
+      ...context,
+      client: mockClient(),
+      now: () => new Date("2026-07-30T02:00:00.000Z"),
+      staleLockMs: 60 * 60 * 1000,
+      isProcessAlive: (processId) => processId === 42,
+    });
+    await expect(sync.synchronize({ commitSha: sourceCommit }, true)).rejects.toMatchObject({ code: "SYNC_IN_PROGRESS" });
+    expect(readFileSync(resolve(context.runtimeDirectory, "sync.lock"), "utf8")).toContain("active-old");
   });
 
   it("falls back to a validated previous snapshot when active storage is damaged", async () => {

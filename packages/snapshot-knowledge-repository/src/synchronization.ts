@@ -6,6 +6,7 @@ import type { AgentAuditSink } from "../../agent-core/src/index";
 import type { DownloadedPersonalKnowledgeArtifact, GitHubPersonalKnowledgeArtifactClient, PersonalKnowledgeArtifactSelector } from "../../personal-knowledge-artifact-client/src/index";
 import { loadPersonalKnowledgeArtifact } from "./artifact";
 import { PersonalKnowledgeSnapshotIngestionService, type ActivePersonalKnowledgeSnapshotInfo } from "./ingestion";
+import { validatePersonalKnowledgeSmokeQuery } from "./query";
 
 export type PersonalKnowledgeSyncState = {
   lastAttemptAt?: string;
@@ -50,6 +51,7 @@ export class PersonalKnowledgeSynchronizationService {
       audit: AgentAuditSink;
       now?: () => Date;
       staleLockMs?: number;
+      isProcessAlive?: (processId: number) => boolean;
     },
   ) {
     mkdirSync(options.runtimeDirectory, { recursive: true });
@@ -99,7 +101,11 @@ export class PersonalKnowledgeSynchronizationService {
         await this.audit("remote_artifact_downloaded", "completed", operationId, { artifactId: download.identity.artifactId, downloadedBytes: download.downloadedBytes, archiveSha256: download.identity.archiveSha256 });
         const candidate = loadPersonalKnowledgeArtifact({ artifactDirectory: download.artifactDirectory });
         if (candidate.snapshot.sourceCommit !== download.identity.sourceCommit || candidate.manifest.sourceCommit !== download.identity.sourceCommit) throw new PersonalKnowledgeSynchronizationError("SOURCE_COMMIT_MISMATCH", "Artifact content source commit does not match the immutable workflow identity.");
-        if (!candidate.repository.getById("concept.knowledge-engineering")) throw new PersonalKnowledgeSynchronizationError("SMOKE_QUERY_FAILED", "Candidate repository smoke query failed.");
+        try {
+          await validatePersonalKnowledgeSmokeQuery(candidate.repository);
+        } catch {
+          throw new PersonalKnowledgeSynchronizationError("SMOKE_QUERY_FAILED", "Candidate repository smoke query or citation validation failed.");
+        }
         if (dryRun) {
           this.updateState({ inProgress: false, operationId: undefined, lastSuccessAt: this.now().toISOString() });
           await this.audit("snapshot_sync_dry_run_completed", "completed", operationId, { contentHash: candidate.snapshot.contentHash });
@@ -107,7 +113,7 @@ export class PersonalKnowledgeSynchronizationService {
         }
         const activeAfter = await this.options.ingestion.ingestCandidate({ artifactDirectory: download.artifactDirectory }, download.identity);
         this.updateState({ inProgress: false, operationId: undefined, lastSuccessAt: this.now().toISOString() });
-        await this.audit("snapshot_sync_completed", "completed", operationId, { contentHash: activeAfter.contentHash, sourceCommit: download.identity.sourceCommit });
+        await this.postCommitAudit("snapshot_sync_completed", operationId, { contentHash: activeAfter.contentHash, sourceCommit: download.identity.sourceCommit });
         return { operationId, dryRun, skipped: false, downloadedBytes: download.downloadedBytes, archiveSha256: download.identity.archiveSha256, validation: "passed", promotion: "promoted", activeBefore, activeAfter, artifact: download.identity };
       } catch (error) {
         const code = synchronizationErrorCode(error);
@@ -124,7 +130,7 @@ export class PersonalKnowledgeSynchronizationService {
     return this.withLock("rollback", async (operationId) => {
       await this.audit("snapshot_sync_rollback_started", "completed", operationId);
       const result = await this.options.ingestion.rollbackToPrevious();
-      await this.audit("snapshot_sync_rollback_completed", "completed", operationId, { contentHash: result.contentHash });
+      await this.postCommitAudit("snapshot_sync_rollback_completed", operationId, { contentHash: result.contentHash });
       return result;
     });
   }
@@ -158,9 +164,11 @@ export class PersonalKnowledgeSynchronizationService {
 
   private isStaleLock(): boolean {
     try {
-      const lock = JSON.parse(readFileSync(this.lockPath, "utf8")) as { startedAt?: string };
+      const lock = JSON.parse(readFileSync(this.lockPath, "utf8")) as { startedAt?: string; processId?: number };
       const startedAt = Date.parse(lock.startedAt ?? "");
-      return Number.isFinite(startedAt) && this.now().getTime() - startedAt > this.staleLockMs;
+      if (!Number.isFinite(startedAt) || this.now().getTime() - startedAt <= this.staleLockMs) return false;
+      if (!Number.isSafeInteger(lock.processId) || Number(lock.processId) < 1) return false;
+      return !(this.options.isProcessAlive ?? isProcessAlive)(Number(lock.processId));
     } catch {
       return false;
     }
@@ -185,6 +193,23 @@ export class PersonalKnowledgeSynchronizationService {
 
   private async audit(action: string, outcome: AgentAuditEvent["outcome"], traceId: string, metadata: AgentAuditEvent["metadata"] = {}): Promise<void> {
     await this.options.audit.append({ id: `audit.personal-sync.${randomUUID()}`, traceId, actorId: "personal-knowledge-sync", action, resourceIds: ["domain.personal-knowledge"], outcome, occurredAt: this.now().toISOString(), metadata });
+  }
+
+  private async postCommitAudit(action: string, traceId: string, metadata: AgentAuditEvent["metadata"]): Promise<void> {
+    try {
+      await this.audit(action, "completed", traceId, metadata);
+    } catch {
+      await this.audit("snapshot_sync_post_commit_audit_degraded", "failed", traceId, { action }).catch(() => undefined);
+    }
+  }
+}
+
+function isProcessAlive(processId: number): boolean {
+  try {
+    process.kill(processId, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
