@@ -12,9 +12,11 @@ Environment=NODE_ENV=production
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/etc/manufacturing-graph-explorer/app.env
 ExecStartPre=/usr/bin/node /opt/manufacturing-graph-explorer/current/dist-agent-api/check-config.mjs
+ExecStartPre=/usr/bin/node /opt/manufacturing-graph-explorer/current/deploy/scripts/wait-for-neo4j.mjs
 ExecStart=/usr/bin/node /opt/manufacturing-graph-explorer/current/dist-agent-api/server.mjs
 Restart=on-failure
 RestartSec=5
+TimeoutStartSec=210
 TimeoutStopSec=30
 KillSignal=SIGTERM
 NoNewPrivileges=true
